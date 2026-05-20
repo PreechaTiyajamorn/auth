@@ -8,7 +8,7 @@ from crestview_auth.core.config import Settings
 from crestview_auth.core.errors import ApiError
 from crestview_auth.core.security import hash_password, hash_token, utcnow
 from crestview_auth.db.session import Base
-from crestview_auth.models.iam import AuthSession, LoginAttempt, RefreshToken, User
+from crestview_auth.models.iam import AuthSession, LoginAttempt, Permission, RefreshToken, Role, RolePermission, User, UserRole
 from crestview_auth.services.auth_service import AuthService
 
 
@@ -292,3 +292,80 @@ def test_logout_all_sessions_revokes_user_sessions_and_tokens():
     assert second_session.status == "REVOKED"
     assert first_token.revoke_reason == "logout_all"
     assert second_token.revoke_reason == "logout_all"
+
+
+def test_effective_authorization_rejects_disabled_user():
+    SessionLocal = session_local()
+
+    with SessionLocal() as db:
+        user = add_user(db, status="DISABLED")
+
+        try:
+            AuthService(db, settings()).effective_authorization(user.user_id)
+        except ApiError as exc:
+            assert exc.status_code == 403
+            assert exc.error == "forbidden"
+        else:
+            raise AssertionError("Expected disabled user authorization to fail")
+
+
+def test_effective_authorization_ignores_expired_user_roles():
+    SessionLocal = session_local()
+
+    with SessionLocal() as db:
+        user = add_user(db)
+        active_role = Role(
+            role_id=str(uuid4()),
+            tenant_id="tenant-1",
+            role_code="active",
+            role_name="Active",
+            is_system_role=False,
+            is_active=True,
+        )
+        expired_role = Role(
+            role_id=str(uuid4()),
+            tenant_id="tenant-1",
+            role_code="expired",
+            role_name="Expired",
+            is_system_role=False,
+            is_active=True,
+        )
+        active_permission = Permission(
+            perm_id=str(uuid4()),
+            perm_code="active.read",
+            perm_name="Active Read",
+            resource="active",
+            action="read",
+            is_system_permission=True,
+            is_active=True,
+        )
+        expired_permission = Permission(
+            perm_id=str(uuid4()),
+            perm_code="expired.read",
+            perm_name="Expired Read",
+            resource="expired",
+            action="read",
+            is_system_permission=True,
+            is_active=True,
+        )
+        db.add_all([active_role, expired_role, active_permission, expired_permission])
+        db.flush()
+        db.add_all(
+            [
+                UserRole(user_id=user.user_id, role_id=active_role.role_id, assigned_at=utcnow()),
+                UserRole(
+                    user_id=user.user_id,
+                    role_id=expired_role.role_id,
+                    assigned_at=utcnow(),
+                    expires_at=utcnow() - timedelta(minutes=1),
+                ),
+                RolePermission(role_id=active_role.role_id, perm_id=active_permission.perm_id, assigned_at=utcnow()),
+                RolePermission(role_id=expired_role.role_id, perm_id=expired_permission.perm_id, assigned_at=utcnow()),
+            ]
+        )
+        db.commit()
+
+        _, roles, permissions = AuthService(db, settings()).effective_authorization(user.user_id)
+
+    assert roles == ["active"]
+    assert permissions == ["active.read"]

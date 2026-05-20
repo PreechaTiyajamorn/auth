@@ -184,6 +184,36 @@ def test_replace_user_roles_reports_missing_role_ids():
             raise AssertionError("Expected missing role to fail")
 
 
+def test_replace_user_roles_rejects_role_from_other_tenant():
+    SessionLocal = session_local()
+
+    with SessionLocal() as db:
+        user = add_user(db)
+        other_tenant_role = Role(
+            role_id=str(uuid4()),
+            tenant_id="tenant-2",
+            role_code="other-admin",
+            role_name="Other Admin",
+            is_system_role=False,
+            is_active=True,
+        )
+        db.add(other_tenant_role)
+        db.commit()
+
+        try:
+            IamService(db, settings()).replace_user_roles(
+                user.user_id,
+                [other_tenant_role.role_id],
+                assigned_by=None,
+            )
+        except ApiError as exc:
+            assert exc.status_code == 404
+            assert exc.error == "not_found"
+            assert exc.details == {"role_ids": [other_tenant_role.role_id]}
+        else:
+            raise AssertionError("Expected cross-tenant role assignment to fail")
+
+
 def test_replace_role_permissions_replaces_existing_permissions():
     SessionLocal = session_local()
 

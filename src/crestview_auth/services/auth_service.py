@@ -1,7 +1,7 @@
 from datetime import timedelta
 from uuid import uuid4
 
-from sqlalchemy import select, update
+from sqlalchemy import or_, select, update
 from sqlalchemy.orm import Session
 
 from crestview_auth.core.config import Settings, get_settings
@@ -155,6 +155,8 @@ class AuthService:
         user = self.db.get(User, user_id)
         if user is None or user.deleted_at is not None:
             raise ApiError(401, "token_invalid", "User no longer exists")
+        if user.status != "ACTIVE":
+            raise ApiError(403, "forbidden", "User is not active")
         roles, permissions = self._roles_permissions(user.user_id)
         return user, roles, permissions
 
@@ -168,10 +170,16 @@ class AuthService:
         )
 
     def _roles_permissions(self, user_id: str) -> tuple[list[str], list[str]]:
+        now = utcnow()
         role_rows = self.db.execute(
             select(Role.role_id, Role.role_code)
             .join(UserRole, UserRole.role_id == Role.role_id)
-            .where(UserRole.user_id == user_id, Role.is_active.is_(True), Role.deleted_at.is_(None))
+            .where(
+                UserRole.user_id == user_id,
+                or_(UserRole.expires_at.is_(None), UserRole.expires_at > now),
+                Role.is_active.is_(True),
+                Role.deleted_at.is_(None),
+            )
         ).all()
         role_ids = [row.role_id for row in role_rows]
         roles = [row.role_code for row in role_rows]

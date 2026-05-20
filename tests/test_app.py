@@ -6,11 +6,50 @@ from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from crestview_auth.core.errors import ApiError
-from crestview_auth.core.security import create_access_token
+from crestview_auth.core.security import create_access_token, utcnow
 from crestview_auth.db.session import Base, get_db
 from crestview_auth.main import create_app
-from crestview_auth.models.iam import User
+from crestview_auth.models.iam import Permission, Role, RolePermission, User, UserRole
 from crestview_auth.schemas.auth import LoginRequest
+
+
+def add_authorized_user(db, *, tenant_id: str, username: str = "admin") -> tuple[str, str]:
+    user_id = str(uuid4())
+    user = User(
+        user_id=user_id,
+        tenant_id=tenant_id,
+        username=username,
+        display_name=username.title(),
+        status="ACTIVE",
+        failed_login_count=0,
+    )
+    role = Role(
+        role_id=str(uuid4()),
+        tenant_id=tenant_id,
+        role_code="system_admin",
+        role_name="System Admin",
+        is_system_role=True,
+        is_active=True,
+    )
+    permission = Permission(
+        perm_id=str(uuid4()),
+        perm_code="iam.admin",
+        perm_name="IAM Admin",
+        resource="iam",
+        action="admin",
+        is_system_permission=True,
+        is_active=True,
+    )
+    db.add_all([user, role, permission])
+    db.flush()
+    db.add_all(
+        [
+            UserRole(user_id=user.user_id, role_id=role.role_id, assigned_at=utcnow()),
+            RolePermission(role_id=role.role_id, perm_id=permission.perm_id, assigned_at=utcnow()),
+        ]
+    )
+    db.commit()
+    return user_id, username
 
 
 def test_app_registers_routes():
@@ -44,6 +83,7 @@ def test_legacy_get_user_route_returns_user():
     user_id = str(uuid4())
 
     with SessionLocal() as db:
+        admin_id, admin_username = add_authorized_user(db, tenant_id="tenant-1")
         db.add(
             User(
                 user_id=user_id,
@@ -61,8 +101,8 @@ def test_legacy_get_user_route_returns_user():
             yield db
 
     token, _ = create_access_token(
-        subject="admin-1",
-        username="admin",
+        subject=admin_id,
+        username=admin_username,
         roles=["system_admin"],
         permissions=["iam.admin"],
         tenant_id="tenant-1",
@@ -93,6 +133,7 @@ def test_get_user_route_accepts_username():
     user_id = str(uuid4())
 
     with SessionLocal() as db:
+        admin_id, admin_username = add_authorized_user(db, tenant_id="00000000-0000-0000-0000-000000000000")
         db.add(
             User(
                 user_id=user_id,
@@ -110,8 +151,8 @@ def test_get_user_route_accepts_username():
             yield db
 
     token, _ = create_access_token(
-        subject="admin-1",
-        username="admin",
+        subject=admin_id,
+        username=admin_username,
         roles=["system_admin"],
         permissions=["iam.admin"],
         tenant_id="00000000-0000-0000-0000-000000000000",
@@ -129,6 +170,47 @@ def test_get_user_route_accepts_username():
 
     assert response.status_code == 200
     assert response.json()["user_id"] == user_id
+
+
+def test_protected_iam_route_rejects_disabled_token_subject():
+    engine = create_engine(
+        "sqlite://",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    Base.metadata.create_all(engine)
+    SessionLocal = sessionmaker(bind=engine)
+
+    with SessionLocal() as db:
+        admin_id, admin_username = add_authorized_user(db, tenant_id="tenant-1")
+        admin = db.get(User, admin_id)
+        admin.status = "DISABLED"
+        db.commit()
+
+    def override_get_db():
+        with SessionLocal() as db:
+            yield db
+
+    token, _ = create_access_token(
+        subject=admin_id,
+        username=admin_username,
+        roles=["system_admin"],
+        permissions=["iam.admin"],
+        tenant_id="tenant-1",
+        client_type="admin",
+        device_id=None,
+    )
+    app = create_app()
+    app.dependency_overrides[get_db] = override_get_db
+    client = TestClient(app)
+
+    response = client.get(
+        "/iam/users",
+        headers={"Authorization": f"Bearer {token}"},
+    )
+
+    assert response.status_code == 403
+    assert response.json()["error"] == "forbidden"
 
 
 def test_correlation_id_header_is_preserved():

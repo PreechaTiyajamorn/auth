@@ -148,8 +148,16 @@ class IamService:
         self.db.commit()
 
     def replace_user_roles(self, user_id: str, role_ids: list[str], assigned_by: str | None) -> None:
-        self.get_user(user_id)
-        found = set(self.db.scalars(select(Role.role_id).where(Role.role_id.in_(role_ids))))
+        user = self.get_user(user_id)
+        found = set(
+            self.db.scalars(
+                select(Role.role_id).where(
+                    Role.role_id.in_(role_ids),
+                    Role.tenant_id == user.tenant_id,
+                    Role.deleted_at.is_(None),
+                )
+            )
+        )
         missing = sorted(set(role_ids) - found)
         if missing:
             raise ApiError(404, "not_found", "Some roles were not found", {"role_ids": missing})
